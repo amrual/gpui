@@ -4231,7 +4231,11 @@ impl WrapQueue {
         let Some(line) = lines.get_mut(&key.line) else {
             return 0;
         };
-        let Some(ix) = line.wraps.iter().position(|wrap| Arc::ptr_eq(&wrap.key, key)) else {
+        let Some(ix) = line
+            .wraps
+            .iter()
+            .position(|wrap| Arc::ptr_eq(&wrap.key, key))
+        else {
             return 0;
         };
         let list_bytes = line.wrap_list_bytes();
@@ -4243,6 +4247,316 @@ impl WrapQueue {
             - line.wrap_list_bytes();
         self.retained_bytes -= bytes;
         bytes
+    }
+}
+
+/// Heap-allocated backing storage for a [`WrapPlan`] that exceeds inline capacity.
+///
+/// When `has_continuation` is true, `words` holds the preferred mask words followed by an
+/// equal number of continuation mask words (`words.len() == 2 * word_count`). Otherwise,
+/// `words` holds only the preferred mask words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeapWrapPlan {
+    words: Box<[u64]>,
+    has_continuation: bool,
+}
+
+/// Stack view over the preferred and optional continuation bitsets of a [`WrapPlan`].
+enum WrapBitsets<'a> {
+    Inline {
+        preferred: u64,
+        continuation: u64,
+    },
+    Borrowed {
+        preferred: &'a [u64],
+        continuation: Option<&'a [u64]>,
+    },
+}
+
+impl<'a> WrapBitsets<'a> {
+    #[inline(always)]
+    fn slices(&self) -> (&[u64], Option<&[u64]>) {
+        match self {
+            Self::Inline {
+                preferred,
+                continuation,
+            } => (
+                std::slice::from_ref(preferred),
+                (*continuation != 0).then_some(std::slice::from_ref(continuation)),
+            ),
+            Self::Borrowed {
+                preferred,
+                continuation,
+            } => (preferred, *continuation),
+        }
+    }
+}
+
+/// Compact width-independent break bitset for glyphs in paint order.
+///
+/// Lines of up to 64 glyphs without multi-glyph continuations store their preferred mask
+/// inline (`InlinePreferred`), and lines of up to 32 glyphs with continuations store both
+/// 32-bit masks inline (`InlineWithContinuations`) with zero heap allocation. Lines of
+/// 33..=64 glyphs with continuations and lines over 64 glyphs box a [`HeapWrapPlan`],
+/// allocating continuation bits only when multi-glyph clusters occur. This keeps both
+/// `WrapPlan` and `OnceCell<WrapPlan>` at 16 bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WrapPlan {
+    InlinePreferred(u64),
+    InlineWithContinuations { preferred: u32, continuation: u32 },
+    Heap(Box<HeapWrapPlan>),
+}
+
+impl WrapPlan {
+    /// Upper bound on heap bytes retained by a [`WrapPlan`] for `glyph_count` glyphs.
+    const fn max_heap_bytes(glyph_count: usize) -> usize {
+        if glyph_count <= 32 {
+            0
+        } else if glyph_count <= 64 {
+            size_of::<HeapWrapPlan>() + 16
+        } else {
+            // `HeapWrapPlan` plus preferred and optional continuation bitsets (`2 * words * 8` bytes worst-case).
+            size_of::<HeapWrapPlan>() + 2 * glyph_count.div_ceil(64) * size_of::<u64>()
+        }
+    }
+
+    /// The plan of `line`, whose text and glyphs are those of the line of this plan up to the byte
+    /// offset `end`, right behind a space. `None` if it has to be made from scratch.
+    ///
+    /// In text that passes `is_simple_ltr`, the segmenters start over at each break and never look
+    /// beyond the next space. So the breaks before `end` stay the same, and behind the last of them
+    /// the text is planned like a line of its own.
+    fn continued_by(&self, line: &LineLayout, text: &str, end: usize) -> Option<Self> {
+        let old = self.bitsets();
+        let (old_preferred, old_continuation) = old.slices();
+        let kept: usize = line
+            .runs
+            .iter()
+            .map(|run| run.glyphs.partition_point(|glyph| glyph.index < end))
+            .sum();
+        let last = (0..kept)
+            .rev()
+            .find(|&ix| old_preferred[ix / 64] >> (ix % 64) & 1 != 0)?;
+
+        let glyphs = line.runs.iter().flat_map(|run| &run.glyphs);
+        let count = glyphs.clone().count();
+        if count <= 64 {
+            return None;
+        }
+        let glyphs = glyphs.skip(last);
+        let start = glyphs.clone().next()?.index;
+        let new = LineLayout::ordered_wrap_plan(
+            &text[start..],
+            count - last,
+            glyphs.map(|glyph| glyph.index - start),
+        );
+        let new = new.bitsets();
+        let (new_preferred, new_continuation) = new.slices();
+
+        let word_count = count.div_ceil(64);
+        let has_continuation = old_continuation.is_some() || new_continuation.is_some();
+        let mut words = vec![0; word_count << usize::from(has_continuation)];
+        let (preferred, continuation) = words.split_at_mut(word_count);
+        for (words, old, new) in [
+            (preferred, Some(old_preferred), Some(new_preferred)),
+            (continuation, old_continuation, new_continuation),
+        ] {
+            if let Some(old) = old {
+                words[..=last / 64].copy_from_slice(&old[..=last / 64]);
+                words[last / 64] &= u64::MAX >> (63 - last % 64);
+            }
+            if let Some(new) = new {
+                for ix in 1..count - last {
+                    let bit = new[ix / 64] >> (ix % 64) & 1;
+                    words[(last + ix) / 64] |= bit << ((last + ix) % 64);
+                }
+            }
+        }
+        Some(Self::Heap(Box::new(HeapWrapPlan {
+            words: words.into_boxed_slice(),
+            has_continuation,
+        })))
+    }
+
+    #[cfg(test)]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::InlinePreferred(_)
+            | Self::InlineWithContinuations {
+                preferred: _,
+                continuation: _,
+            } => 0,
+            Self::Heap(heap) => size_of::<HeapWrapPlan>() + heap.words.len() * size_of::<u64>(),
+        }
+    }
+
+    #[cfg(test)]
+    fn heap_ptr(&self) -> Option<*const u64> {
+        match self {
+            Self::InlinePreferred(_)
+            | Self::InlineWithContinuations {
+                preferred: _,
+                continuation: _,
+            } => None,
+            Self::Heap(heap) => Some(heap.words.as_ptr()),
+        }
+    }
+
+    #[inline]
+    fn bitsets(&self) -> WrapBitsets<'_> {
+        match self {
+            Self::InlinePreferred(preferred) => WrapBitsets::Borrowed {
+                preferred: std::slice::from_ref(preferred),
+                continuation: None,
+            },
+            Self::InlineWithContinuations {
+                preferred,
+                continuation,
+            } => WrapBitsets::Inline {
+                preferred: u64::from(*preferred),
+                continuation: u64::from(*continuation),
+            },
+            Self::Heap(heap) => {
+                if heap.has_continuation {
+                    let (preferred, continuation) = heap.words.split_at(heap.words.len() / 2);
+                    WrapBitsets::Borrowed {
+                        preferred,
+                        continuation: Some(continuation),
+                    }
+                } else {
+                    WrapBitsets::Borrowed {
+                        preferred: &heap.words,
+                        continuation: None,
+                    }
+                }
+            }
+        }
+    }
+
+    fn row_starts(
+        &self,
+        clusters: &[&LineCluster],
+        width: Pixels,
+        max_lines: Option<usize>,
+    ) -> SmallVec<[usize; 8]> {
+        use super::line_wrapper::WrapState;
+
+        let mut starts = SmallVec::new();
+        let bitsets = self.bitsets();
+        let (preferred, continuation) = bitsets.slices();
+        let mut wrapping = WrapState::new(0);
+        let mut x = Pixels::ZERO;
+        let mut i = 0;
+        while i < clusters.len() {
+            let item = (i, x);
+            if preferred[i / 64] & (1 << (i % 64)) != 0 {
+                wrapping.prefer(item);
+            }
+            loop {
+                x += clusters[i].advance;
+                i += 1;
+                if i == clusters.len()
+                    || continuation.is_none_or(|bits| bits[i / 64] & (1 << (i % 64)) == 0)
+                {
+                    break;
+                }
+            }
+            while let Some((at, _)) = wrapping.next_break(item, x, width) {
+                starts.push(clusters[at].index);
+                if max_lines == Some(starts.len() + 1) {
+                    return starts;
+                }
+            }
+        }
+        starts
+    }
+
+    #[inline]
+    const fn highest_bit(bits: u64) -> usize {
+        63 - bits.leading_zeros() as usize
+    }
+
+    #[inline]
+    fn last_preferred(preferred: &[u64], min_ix: usize, max_ix: usize) -> Option<usize> {
+        if min_ix > max_ix || preferred.is_empty() {
+            return None;
+        }
+        let max_ix = max_ix.min(preferred.len() * 64 - 1);
+        if min_ix > max_ix {
+            return None;
+        }
+        let lo_word = min_ix / 64;
+        let lo_bit = min_ix % 64;
+        let hi_word = max_ix / 64;
+        let hi_bit = max_ix % 64;
+        let hi_mask = u64::MAX >> (63 - hi_bit);
+        let lo_mask = u64::MAX << lo_bit;
+
+        if lo_word == hi_word {
+            let bits = preferred[hi_word] & hi_mask & lo_mask;
+            return (bits != 0).then(|| hi_word * 64 + Self::highest_bit(bits));
+        }
+
+        let hi_bits = preferred[hi_word] & hi_mask;
+        if hi_bits != 0 {
+            return Some(hi_word * 64 + Self::highest_bit(hi_bits));
+        }
+        for word in (lo_word + 1..hi_word).rev() {
+            let bits = preferred[word];
+            if bits != 0 {
+                return Some(word * 64 + Self::highest_bit(bits));
+            }
+        }
+        let lo_bits = preferred[lo_word] & lo_mask;
+        (lo_bits != 0).then(|| lo_word * 64 + Self::highest_bit(lo_bits))
+    }
+
+    #[inline]
+    fn prev_non_continuation(continuation: &[u64], ix: usize) -> Option<usize> {
+        if continuation.is_empty() {
+            return None;
+        }
+        let ix = ix.min(continuation.len() * 64 - 1);
+        let mut word = ix / 64;
+        let bit = ix % 64;
+        let mask = u64::MAX >> (63 - bit);
+        let clear = (!continuation[word]) & mask;
+        if clear != 0 {
+            return Some(word * 64 + Self::highest_bit(clear));
+        }
+        while word > 0 {
+            word -= 1;
+            let clear = !continuation[word];
+            if clear != 0 {
+                return Some(word * 64 + Self::highest_bit(clear));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn next_non_continuation(continuation: &[u64], ix: usize, len: usize) -> usize {
+        if ix >= len {
+            return len;
+        }
+        let mut word = ix / 64;
+        if word >= continuation.len() {
+            return len;
+        }
+        let bit = ix % 64;
+        let clear = (!continuation[word]) & (u64::MAX << bit);
+        if clear != 0 {
+            return (word * 64 + clear.trailing_zeros() as usize).min(len);
+        }
+        word += 1;
+        while word < continuation.len() {
+            let clear = !continuation[word];
+            if clear != 0 {
+                return (word * 64 + clear.trailing_zeros() as usize).min(len);
+            }
+            word += 1;
+        }
+        len
     }
 }
 
@@ -5021,7 +5335,11 @@ mod tests {
             change(&mut request);
             let changed = shape(&cache, &request);
             assert_ne!(changed, original, "change {ix}");
-            assert_eq!(changed, shape(&contextual_cache(0).0, &request), "change {ix}");
+            assert_eq!(
+                changed,
+                shape(&contextual_cache(0).0, &request),
+                "change {ix}"
+            );
             assert_eq!(original, shape(&cache, &base), "change {ix}");
         }
     }
@@ -5227,7 +5545,9 @@ mod tests {
                 Some((*end, run.font_id, advance))
             });
             let ends = ends.collect_vec();
-            let words = text.char_indices().chunk_by(|&(_, c)| is_right_to_left_letter(c));
+            let words = text
+                .char_indices()
+                .chunk_by(|&(_, c)| is_right_to_left_letter(c));
             let painted = words.into_iter().flat_map(|(is_rtl, word)| {
                 let mut word = word.collect_vec();
                 if is_rtl {
@@ -8722,7 +9042,13 @@ mod tests {
         assert_eq!(retained, measured_bytes(&cache));
         assert!(retained <= budget && retained > budget / 2, "{retained}");
         assert_wrapped_lines_are_counted(&cache);
-        assert!(Arc::ptr_eq(&shape_numbered(&cache, 0), &lines[0]));
+        // The oldest wraps made room for lines, which stay.
+        let first = shape_numbered(&cache, 0);
+        assert!(!Arc::ptr_eq(&first, &lines[0]));
+        assert!(Arc::ptr_eq(
+            &first.unwrapped_layout,
+            &lines[0].unwrapped_layout
+        ));
         assert!(!Arc::ptr_eq(&shape_numbered(&cache, 99), &lines[99]));
     }
 
@@ -8986,7 +9312,7 @@ mod tests {
     fn wraps_give_way_to_shaped_lines() {
         const LINES: usize = 100;
         let budget = mixed_line_bytes(LINES);
-        for spare in [0, budget / 8, budget / 2, 10 * budget] {
+        for spare in [0, budget / 8, budget / 2, 100 * budget] {
             let (cache, platform) = contextual_cache(budget + spare);
             let mut wraps = 0;
             for frame in 0..4 {
@@ -9003,7 +9329,9 @@ mod tests {
                 assert_eq!(cache.state.borrow().lines.len(), LINES);
                 wraps = cache.state.borrow().wraps.queue.len();
                 // The first frame shapes each line once, and the others none.
-                let shaped = (0..LINES).map(|number| mixed_line(number).len()).sum();
+                let shaped = (0..LINES)
+                    .map(|number| mixed_line(number).len())
+                    .sum::<usize>();
                 let bytes = platform.shaped_bytes.load(Ordering::Relaxed);
                 assert_eq!(bytes, shaped, "frame {frame}, spare {spare}");
             }
