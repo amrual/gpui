@@ -128,11 +128,9 @@ impl AtlasChanges {
         areas.try_fold(first, |area, written| Some(area.union(&written?)))
     }
 
-    /// Для многократных проверок в одном кадре строит индекс по одной оси.
-    pub(crate) fn tile_filter(
-        &self,
-        sprite_count: usize,
-    ) -> Option<impl Fn(&AtlasTile) -> bool + '_> {
+    /// Does the same as [`Self::touches`], but faster for many tiles in one frame. `None` if an
+    /// index isn't worth it for `sprite_count` tiles.
+    pub fn tile_filter(&self, sprite_count: usize) -> Option<impl Fn(&AtlasTile) -> bool + '_> {
         use crate::{Along, Axis, point};
 
         // На коротких списках дешевле обойти записи в исходном порядке.

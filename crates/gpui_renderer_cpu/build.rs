@@ -35,7 +35,12 @@ fn main() {
         "gpui_frame_damage",
         scene.contains("mod damage;")
             && scene.contains("mod painted_frame;")
-            && source("atlas").contains("pub enum AtlasChanges"),
+            && scene.contains("pub enum CornerCurve")
+            && source("scene/painted_frame").contains("pub fn batches(")
+            && {
+                let atlas = source("atlas");
+                atlas.contains("pub enum AtlasChanges") && atlas.contains("pub fn tile_filter(")
+            },
     );
     capability("gpui_corner_curve", scene.contains("pub enum CornerCurve"));
     capability(

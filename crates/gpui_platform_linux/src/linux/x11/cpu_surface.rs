@@ -186,7 +186,8 @@ impl CpuSurface for X11CpuSurface {
             Frame::Shared(frame) => frame.pixels(&self.window.xcb)?,
             Frame::Private(pixels) => pixels,
         };
-        let canvas = Canvas::new(pixels, self.size.width.into(), self.size.height.into());
+        let canvas =
+            Canvas::new(pixels, self.size.width.into(), self.size.height.into()).with_last_frame();
         let changed = renderer.draw(scene, canvas, 1);
         let parts = parts_to_copy(&changed, mem::take(&mut self.exposed));
         match frame {
@@ -395,7 +396,10 @@ fn rows(frame: &[u32], size: Size<DevicePixels>, part: Bounds<DevicePixels>) -> 
 mod tests {
     use super::*;
     use crate::linux::GIVES_MEMORY_BACK;
-    use gpui::{ContentMask, Quad};
+    use gpui::{
+        AtlasKey, ContentMask, ImageId, PlatformAtlas as _, PolychromeSprite, Quad,
+        RenderImageParams,
+    };
     use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
     use x11rb::protocol::{
         Event,
@@ -489,6 +493,119 @@ mod tests {
             window.surface.shares_memory = false;
             window.resize(400, 300);
             window.resize(30, 20);
+            xcb.destroy_window(window.surface.window.id).unwrap();
+        }
+    }
+
+    /// Only run by linux-window-tests.sh on a private Xvfb.
+    #[test]
+    #[ignore = "requires a private X server"]
+    fn isolated_display_moves_the_pixels_of_a_scrolled_list() {
+        const SIDE: i32 = 400;
+        let (xcb, screen) = XCBConnection::connect(None).unwrap();
+        let xcb = Rc::new(xcb);
+        for shares_memory in [true, false] {
+            let mut window = TestWindow::new(&xcb, screen, 24, shares_memory);
+            window
+                .surface
+                .configure(bounds(0, 0, SIDE, SIDE).size, false);
+            xcb.configure_window(
+                window.surface.window.id,
+                &ConfigureWindowAux::new().width(400).height(400),
+            )
+            .unwrap();
+            let key = AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(1),
+                frame_index: 0,
+            });
+            let texels = [[0u8, 0, 0, 255], [0, 0, 255, 255]].concat().repeat(8);
+            let mut fresh = CpuRenderer::default();
+            let [tile, same_tile] = [&window.renderer, &fresh].map(|renderer| {
+                let mut picture = || Ok(Some((bounds(0, 0, 4, 4).size, texels.clone().into())));
+                let atlas = renderer.sprite_atlas();
+                atlas
+                    .get_or_insert_with(key.clone(), &mut picture)
+                    .unwrap()
+                    .unwrap()
+            });
+            assert_eq!(tile, same_tile);
+            let list = |top: i32| {
+                let place = |area: Bounds<DevicePixels>| area.map(|side| (side.0 as f32).into());
+                let everything = place(bounds(0, 0, SIDE, SIDE));
+                let content_mask = ContentMask { bounds: everything };
+                let mut scene = Scene::default();
+                scene.insert_primitive(Quad {
+                    bounds: everything,
+                    content_mask,
+                    background: gpui::white().into(),
+                    ..Default::default()
+                });
+                for row in 0..40 {
+                    let inside = (1..20).map(|column| column * 20 + (row * row + column * 3) % 13);
+                    for x in inside.chain([0, SIDE - 4]) {
+                        scene.insert_primitive(PolychromeSprite {
+                            order: 0,
+                            corner_curve: Default::default(),
+                            pad: 0,
+                            tile,
+                            grayscale: false.into(),
+                            opacity: 1.0,
+                            bounds: place(bounds(x, top + row * 16, 4, 4)),
+                            content_mask,
+                            corner_radii: Default::default(),
+                        });
+                    }
+                }
+                scene.finish();
+                scene
+            };
+            let mark = 0xff12_3456;
+            let at = |y: i32| (y * SIDE + SIDE / 2) as usize;
+            let mut marked = 200;
+            for (frame, step) in [0, -5, 3, -30, 16, -1].into_iter().enumerate() {
+                if frame == 1 {
+                    // Drawing this pixel again would erase the mark.
+                    window.pixels()[at(marked)] = mark;
+                }
+                if frame == 3 {
+                    // The server clears a part that the window has to restore while it scrolls.
+                    let id = window.surface.window.id;
+                    xcb.clear_area(false, id, 50, 60, 200, 300).unwrap();
+                    window.surface.expose(&xproto::ExposeEvent {
+                        response_type: xproto::EXPOSE_EVENT,
+                        sequence: 0,
+                        window: id,
+                        x: 50,
+                        y: 60,
+                        width: 200,
+                        height: 300,
+                        count: 0,
+                    });
+                }
+                marked += step;
+                let top = marked - 240;
+                assert!(
+                    window
+                        .surface
+                        .draw(&mut window.renderer, &list(top))
+                        .unwrap()
+                );
+                let mut expected = vec![0; (SIDE * SIDE) as usize];
+                fresh.forget();
+                let canvas = Canvas::new(&mut expected, SIDE as usize, SIDE as usize);
+                fresh.draw(&list(top), canvas, 1);
+                if frame > 0 {
+                    expected[at(marked)] = mark;
+                }
+                assert!(
+                    window
+                        .shown()
+                        .iter()
+                        .map(|pixel| pixel | 0xff00_0000)
+                        .eq(expected),
+                    "frame {frame}"
+                );
+            }
             xcb.destroy_window(window.surface.window.id).unwrap();
         }
     }
@@ -663,8 +780,17 @@ mod tests {
             assert!(self.surface.draw(&mut self.renderer, &scene).unwrap());
         }
 
-        fn compare(&self, square: Bounds<DevicePixels>) {
-            let Target { xcb, id, depth, .. } = &self.surface.window;
+        fn pixels(&mut self) -> &mut [u32] {
+            let xcb = self.surface.window.xcb.clone();
+            match self.surface.frame.as_mut().unwrap() {
+                Frame::Shared(frame) => frame.pixels(&xcb).unwrap(),
+                Frame::Private(pixels) => pixels,
+            }
+        }
+
+        /// What the server shows.
+        fn shown(&self) -> Vec<u32> {
+            let Target { xcb, id, .. } = &self.surface.window;
             let (width, height) = (self.surface.size.width.0, self.surface.size.height.0);
             let format = ImageFormat::Z_PIXMAP;
             let image = xcb
@@ -672,9 +798,14 @@ mod tests {
                 .unwrap()
                 .reply()
                 .unwrap();
-            let shown = bytemuck::pod_collect_to_vec::<u8, u32>(&image.data);
+            bytemuck::pod_collect_to_vec::<u8, u32>(&image.data)
+        }
+
+        fn compare(&self, square: Bounds<DevicePixels>) {
+            let depth = self.surface.window.depth;
+            let width = self.surface.size.width.0;
             let used_bits = u32::MAX >> (32 - depth);
-            for (index, pixel) in shown.into_iter().enumerate() {
+            for (index, pixel) in self.shown().into_iter().enumerate() {
                 let position = point(index as i32 % width, index as i32 / width);
                 let expected = if square.contains(&position.map(DevicePixels)) {
                     0xffff_0000

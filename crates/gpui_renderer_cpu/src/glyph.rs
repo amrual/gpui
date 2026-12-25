@@ -496,18 +496,24 @@ fn columns_inside(corners: &[[i64; 2]; 4], y: i32) -> Range<i32> {
     start..end
 }
 
+/// Whether a sprite with this transformation is drawn where its bounds are.
+#[inline(always)]
+pub(crate) fn is_unit(matrix: &TransformationMatrix) -> bool {
+    let [[xx, xy], [yx, yy]] = matrix.rotation_scale;
+    let [tx, ty] = matrix.translation;
+    // As integers, all six numbers are compared at once.
+    [xx, xy, yx, yy, tx, ty].map(f32::to_bits) == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(f32::to_bits)
+}
+
 pub(crate) fn transformed_bounds(
     matrix: &TransformationMatrix,
     bounds: Bounds<ScaledPixels>,
 ) -> Bounds<ScaledPixels> {
-    let [[xx, xy], [yx, yy]] = matrix.rotation_scale;
-    let [tx, ty] = matrix.translation;
-    // As integers, all six numbers are compared at once.
-    if [xx, xy, yx, yy, tx, ty].map(f32::to_bits)
-        == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0].map(f32::to_bits)
-    {
+    if is_unit(matrix) {
         return bounds;
     }
+    let [[xx, xy], [yx, yy]] = matrix.rotation_scale;
+    let [tx, ty] = matrix.translation;
     let [first, rest @ ..] = [
         bounds.origin,
         bounds.top_right(),

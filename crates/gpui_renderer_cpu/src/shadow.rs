@@ -229,8 +229,23 @@ struct BlurredCornerShape {
     offset: [f32; 2],
 }
 
-impl BlurredBox {
-    fn new(shadow: &Shadow, corners: &mut BlurredCorners) -> Self {
+/// What a [`BlurredBox`] is made of before its corners are looked up.
+struct BlurredBoxShape {
+    /// The shapes of the corners and where they bend.
+    corners: [[(BlurredCornerShape, [i32; 2]); 2]; 2],
+    middle: [i32; 2],
+}
+
+/// How far below or above the line where each corner of a blurred shadow begins to bend the first
+/// row is. Because of rounding errors, this can change when a shadow moves, even by whole pixels.
+#[cfg(gpui_frame_damage)]
+pub(crate) fn bends(shadow: &Shadow) -> [f32; 4] {
+    let [[a, b], [c, d]] = BlurredBoxShape::new(shadow).corners;
+    [a, b, c, d].map(|(shape, _)| shape.offset[1])
+}
+
+impl BlurredBoxShape {
+    fn new(shadow: &Shadow) -> Self {
         let scale = (shadow.blur_radius.as_f32() * std::f32::consts::SQRT_2).max(1e-6);
         let inverse_scale = 1.0 / scale;
         let bounds = shadow.shape_bounds;
@@ -246,7 +261,7 @@ impl BlurredBox {
             CornerCurve::Circular => (1.0, 1.0),
             CornerCurve::Continuous => (0.955, 1.3),
         };
-        let mut place = |radius: f32, is_right: bool, is_bottom: bool| {
+        let place = |radius: f32, is_right: bool, is_bottom: bool| {
             let widen = |radius: f32, blur: f32| {
                 let blur = blur * scale;
                 (radius * radius + blur * blur).sqrt().min(0.5 * min_edge)
@@ -278,11 +293,7 @@ impl BlurredBox {
                 min_edge: min_edge.min(6.0 * scale),
                 offset: [offset_x, offset_y],
             };
-            let corner = corners.get(shape.key(), || Arc::new(BlurredCorner::new(shape)));
-            PlacedCorner {
-                corner: corner.clone(),
-                bend: [column, row],
-            }
+            (shape, [column, row])
         };
         let radii = shadow.shape_corner_radii.map(|radius| radius.as_f32());
         Self {
@@ -297,6 +308,23 @@ impl BlurredBox {
                 ],
             ],
             middle: center.map(|position| ceil(position - 0.5)),
+        }
+    }
+}
+
+impl BlurredBox {
+    fn new(shadow: &Shadow, corners: &mut BlurredCorners) -> Self {
+        let shape = BlurredBoxShape::new(shadow);
+        let mut place = |(shape, bend): (BlurredCornerShape, _)| {
+            let corner = corners.get(shape.key(), || Arc::new(BlurredCorner::new(shape)));
+            PlacedCorner {
+                corner: corner.clone(),
+                bend,
+            }
+        };
+        Self {
+            corners: shape.corners.map(|half| half.map(&mut place)),
+            middle: shape.middle,
         }
     }
 

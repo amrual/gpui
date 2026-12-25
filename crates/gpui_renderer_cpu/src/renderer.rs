@@ -2,6 +2,8 @@ use std::rc::Rc;
 
 #[cfg(not(gpui_frame_damage))]
 use crate::damage::FrameDamage;
+#[cfg(gpui_frame_damage)]
+use crate::scroll;
 use crate::{DamageRegion, MAX_DAMAGE_REGIONS};
 use gpui::{Bounds, ContentMask, ScaledPixels, Scene};
 #[cfg(gpui_frame_damage)]
@@ -26,6 +28,8 @@ pub struct CpuRenderer {
     damage: FrameDamage,
     #[cfg(gpui_frame_damage)]
     shown: Option<PaintedFrame>,
+    #[cfg(gpui_frame_damage)]
+    pub(crate) search: scroll::Search,
     is_bgr: bool,
     /// Keeps the caller's painter and reusable helper threads for large frames.
     workers: Workers,
@@ -33,6 +37,9 @@ pub struct CpuRenderer {
     pub(crate) background: u32,
     #[cfg(gpui_custom_passes)]
     skipped_custom_passes: bool,
+    /// How many frames moved pixels.
+    #[cfg(all(test, gpui_frame_damage))]
+    pub(crate) scrolled_frames: usize,
 }
 
 impl CpuRenderer {
@@ -60,6 +67,7 @@ impl CpuRenderer {
         {
             self.damage.reset();
             self.shown = None;
+            self.search = Default::default();
         }
         #[cfg(not(gpui_frame_damage))]
         {
@@ -92,7 +100,7 @@ impl CpuRenderer {
     pub fn draw(
         &mut self,
         scene: &Scene,
-        canvas: Canvas<'_>,
+        #[cfg_attr(not(gpui_frame_damage), expect(unused_mut))] mut canvas: Canvas<'_>,
         age: usize,
     ) -> SmallVec<[DamageRegion; MAX_DAMAGE_REGIONS]> {
         let size = canvas.size();
@@ -114,11 +122,29 @@ impl CpuRenderer {
                 height: size.height.0 as u32,
                 clear_color: [0.0; 4],
             };
-            let damage = self
-                .damage
-                .advance(scene, &self.atlas.take_changes(), target, age);
-            damage.separate_regions()
+            let changes = self.atlas.take_changes();
+            let damage = self.damage.advance(scene, &changes, target, age);
+            let regions = damage.separate_regions();
+            let plan = Plan::new(&regions);
+            if canvas.shows_last_frame
+                && plan.threads == 1
+                && let Some(last) = &self.shown
+                && let Some(scroll) = self.search.find(last, scene, &changes, &regions)
+            {
+                #[cfg(test)]
+                {
+                    self.scrolled_frames += 1;
+                }
+                canvas.scroll(scroll.to, scroll.by);
+                let others = regions.iter().filter(|region| **region != scroll.region);
+                let parts = others.copied().chain(scroll.rest).collect::<Vec<_>>();
+                self.draw_parts(scene, canvas, &parts, scroll.region, Plan::new(&parts));
+            } else {
+                self.draw_regions(scene, canvas, &regions, plan);
+            }
+            regions
         };
+        #[cfg(not(gpui_frame_damage))]
         self.draw_regions(scene, canvas, &regions, Plan::new(&regions));
         #[cfg(gpui_frame_damage)]
         {
@@ -137,6 +163,18 @@ impl CpuRenderer {
         regions: &[DamageRegion],
         plan: Plan,
     ) {
+        self.draw_parts(scene, canvas, regions, DamageRegion::default(), plan);
+    }
+
+    /// Draws `regions`, some of which are parts of `scrolled`.
+    fn draw_parts(
+        &mut self,
+        scene: &Scene,
+        canvas: Canvas<'_>,
+        regions: &[DamageRegion],
+        scrolled: DamageRegion,
+        plan: Plan,
+    ) {
         if regions.is_empty() {
             return;
         }
@@ -148,6 +186,7 @@ impl CpuRenderer {
             let frame = Frame {
                 batches: Batches::new(scene),
                 regions,
+                scrolled,
                 tiles,
                 background: self.background,
                 is_bgr: self.is_bgr,
@@ -411,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn stripes_look_the_same_in_bands() {
+    fn stripes_look_the_same_in_bands_and_after_scrolling() {
         let everything = DamageRegion {
             left: 0,
             top: 0,
@@ -434,6 +473,22 @@ mod tests {
             pixels
         });
         assert!(whole == bands);
+        let mut parts = vec![0; SIDE * SIDE];
+        let plan = Plan {
+            threads: 1,
+            rows: usize::MAX,
+        };
+        for top in (0..everything.bottom).step_by(16) {
+            let bottom = everything.bottom.min(top + 16);
+            let part = DamageRegion {
+                top,
+                bottom,
+                ..everything
+            };
+            let canvas = Canvas::new(&mut parts, SIDE, SIDE);
+            renderer.draw_parts(&stripes, canvas, &[part], everything, plan);
+        }
+        assert!(whole == parts);
     }
 
     #[test]
@@ -1119,6 +1174,7 @@ mod tests {
                         let frame = Frame {
                             batches: Batches::new(&scene),
                             regions: &[],
+                            scrolled: DamageRegion::default(),
                             tiles,
                             background: 0,
                             is_bgr: false,

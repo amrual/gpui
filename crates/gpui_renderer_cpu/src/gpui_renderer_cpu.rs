@@ -22,6 +22,8 @@ mod path;
 mod quad;
 mod renderer;
 mod sample;
+#[cfg(gpui_frame_damage)]
+mod scroll;
 mod shadow;
 mod shape;
 mod underline;
