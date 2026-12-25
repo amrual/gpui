@@ -31,6 +31,9 @@ const BUS: &str = "org.freedesktop.DBus";
 /// rather than a specific action button.
 const DEFAULT_ACTION: &str = "default";
 
+/// How long the server has to answer a call, as long as libdbus and GDBus wait by default.
+const CALL_TIMEOUT: Duration = Duration::from_secs(25);
+
 /// What the user chose, and the server's token that lets the app take the focus for it.
 type Response = (SystemNotificationResponse, Option<String>);
 
@@ -135,6 +138,7 @@ pub(crate) struct SystemNotificationState {
     /// so apps that never post a notification don't connect to the session bus.
     requests: mpsc::UnboundedSender<Request>,
     responses: SystemNotificationResponses<Response>,
+    call_timeout: Duration,
     /// The token of the last response, and when the app got it.
     activation_token: Rc<Cell<Option<(String, Instant)>>>,
 }
@@ -191,6 +195,7 @@ impl SystemNotificationState {
             posted: Arc::default(),
             requests: mpsc::unbounded().0,
             responses: SystemNotificationResponses::default(),
+            call_timeout: CALL_TIMEOUT,
             activation_token: Rc::default(),
         }
     }
@@ -230,7 +235,12 @@ impl SystemNotificationState {
         let (requests, pending_requests) = mpsc::unbounded();
         self.requests = requests;
         self.posted = Arc::default();
-        let connection = ServerConnection::open(self.posted.clone(), self.responses.sender());
+        let connection = ServerConnection::open(
+            self.posted.clone(),
+            self.responses.sender(),
+            executor.clone(),
+            self.call_timeout,
+        );
         executor
             .spawn(async move {
                 match connection.await {
@@ -289,6 +299,8 @@ struct ServerConnection {
     posted: Arc<Mutex<PostedNotifications>>,
     response_sender: mpsc::UnboundedSender<Response>,
     connection: Connection,
+    executor: BackgroundExecutor,
+    call_timeout: Duration,
     /// Everything that arrives on the connection.
     messages: MessageStream,
     /// The connection that owns the server's name. A server that was replaced can still answer and
@@ -302,6 +314,8 @@ impl ServerConnection {
     async fn open(
         posted: Arc<Mutex<PostedNotifications>>,
         response_sender: mpsc::UnboundedSender<Response>,
+        executor: BackgroundExecutor,
+        call_timeout: Duration,
     ) -> zbus::Result<Self> {
         let connection = Connection::session().await?;
         let messages = MessageStream::from(&connection);
@@ -325,6 +339,8 @@ impl ServerConnection {
             posted,
             response_sender,
             connection,
+            executor,
+            call_timeout,
             messages,
             server: server.map(|owner| owner.to_string()),
             shown: FxHashMap::default(),
@@ -409,7 +425,15 @@ impl ServerConnection {
     async fn call(&mut self, call: Message) -> zbus::Result<Message> {
         self.connection.send(&call).await?;
         let serial = Some(call.primary_header().serial_num());
-        while let Some(message) = self.messages.next().await {
+        // A server that hangs must not hold up what comes after this call.
+        let mut timeout = self.executor.timer(self.call_timeout);
+        loop {
+            let next = select(self.messages.next(), &mut timeout).await;
+            let message = match next {
+                Either::Left((Some(message), _)) => message,
+                Either::Left((None, _)) => break,
+                Either::Right(_) => return Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+            };
             let message = message?;
             if message.header().reply_serial() != serial {
                 self.receive(&message);
@@ -1103,6 +1127,8 @@ mod tests {
             let mut connection = ServerConnection::open(
                 notifications.posted.clone(),
                 notifications.responses.sender(),
+                executor.clone(),
+                CALL_TIMEOUT,
             )
             .await
             .expect("connect to the bus");
@@ -1237,6 +1263,30 @@ mod tests {
         };
         run_on_private_bus(
             "a_dismissal_for_a_replaced_server_does_not_reach_the_new_one",
+            scenario,
+        );
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_does_not_hold_up_later_posts() {
+        let scenario = async {
+            let platform = LinuxPlatform::new(WindowingModes::HEADLESS);
+            let executor = platform.foreground_executor().background_executor();
+            let mut notifications = SystemNotificationState::new();
+            notifications.call_timeout = Duration::from_secs(1);
+            let (_answer, slow_answer) = oneshot::channel();
+            let (hung_server, mut received) = Server::start_with(Some(slow_answer)).await;
+
+            notifications.show(&executor, None, notification("chat", "Slow"));
+            assert_eq!(received.next().await, notify("Slow", 0));
+            notifications.show(&executor, None, notification("call", "Bob"));
+
+            hung_server.release_name(SERVER).await.expect("step down");
+            let (_server, mut received) = Server::start().await;
+            assert_eq!(received.next().await, notify("Bob", 0));
+        };
+        run_on_private_bus(
+            "a_server_that_does_not_answer_does_not_hold_up_later_posts",
             scenario,
         );
     }
