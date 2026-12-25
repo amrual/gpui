@@ -109,6 +109,10 @@ thread_local! {
 // Some clipboard items, like images, may take a very long time to produce a
 // `SelectionNotify`. Multiple seconds long.
 const LONG_TIMEOUT_DUR: Duration = Duration::from_millis(4000);
+/// How long one paste can take, however steadily the data arrives. The caller waits for it.
+const TRANSFER_TIME_LIMIT: Duration = Duration::from_secs(30);
+/// The most bytes that a pasted item can have. A longer one is refused, not cut.
+const CLIPBOARD_MAX_BYTES: usize = 256 * 1024 * 1024;
 const MAX_UNKNOWN_TARGET_NAMES: usize = 256;
 const MAX_INCR_TRANSFERS: usize = 32;
 const CHANGE_PROPERTY_HEADER_BYTES: usize = 24;
@@ -125,6 +129,9 @@ struct XContext {
     win_id: u32,
     /// The owner of the selection that was asked last.
     owner: AtomicU32,
+    /// When a paste that reads through this connection is given up.
+    paste_ends: Instant,
+    paste_max_bytes: usize,
 }
 
 struct Inner {
@@ -189,7 +196,16 @@ impl XContext {
             conn,
             win_id,
             owner: AtomicU32::new(NONE),
+            paste_ends: Instant::now() + TRANSFER_TIME_LIMIT,
+            paste_max_bytes: CLIPBOARD_MAX_BYTES,
         })
+    }
+
+    fn check_paste_size(&self, size: usize) -> Result<()> {
+        if size > self.paste_max_bytes {
+            return Err(Error::unknown("the clipboard owner sent too many bytes"));
+        }
+        Ok(())
     }
 
     /// Asks for a `DestroyNotify` when the owner of the selection goes away.
@@ -778,8 +794,11 @@ impl Inner {
                 ),
             }
             if using_incr {
-                deadline = Instant::now() + LONG_TIMEOUT_DUR;
+                deadline = reader.paste_ends.min(Instant::now() + LONG_TIMEOUT_DUR);
             }
+        }
+        if using_incr && Instant::now() >= reader.paste_ends {
+            return Err(Error::unknown("the clipboard owner did not finish in time"));
         }
         log::info!("Time-out hit while reading the clipboard.");
         Err(Error::ContentNotAvailable)
@@ -901,6 +920,7 @@ impl Inner {
             }
             Ok(ReadSelNotifyResult::IncrStarted)
         } else {
+            reader.check_paste_size(reply.value.len())?;
             Ok(ReadSelNotifyResult::GotData(ClipboardData {
                 bytes: reply.value,
                 format: reply.type_,
@@ -947,6 +967,7 @@ impl Inner {
             // This indicates that all the data has been sent.
             return Ok(true);
         }
+        reader.check_paste_size(incr_data.len().saturating_add(reply.value.len()))?;
         incr_data.extend(reply.value);
 
         // Not yet complete
@@ -1852,6 +1873,11 @@ mod tests {
         /// With a delay, answers a conversion with an `INCR` transfer whose only segment, `text`,
         /// comes that late.
         fn with_incr_delay(incr_delay: Option<Duration>) -> Self {
+            Self::with_incr_segments(incr_delay, 1)
+        }
+
+        /// The same with `segments` of `text`, each that late after the one before.
+        fn with_incr_segments(incr_delay: Option<Duration>, segments: usize) -> Self {
             let listener = (50..=5000)
                 .find_map(|d| TcpListener::bind(("127.0.0.1", 6000 + d)).ok())
                 .unwrap();
@@ -1869,7 +1895,8 @@ mod tests {
                     let get_property_count = server_get_property_count.clone();
                     let incr_atom = server_incr_atom.clone();
                     std::thread::spawn(move || {
-                        Self::serve(&mut stream, get_property_count, incr_atom, incr_delay)
+                        let count = get_property_count;
+                        Self::serve(&mut stream, count, incr_atom, incr_delay, segments)
                     });
                 }
             });
@@ -1891,6 +1918,7 @@ mod tests {
             get_property_count: Arc<AtomicUsize>,
             incr_atom: Arc<AtomicU32>,
             incr_delay: Option<Duration>,
+            segments: usize,
         ) {
             use std::io::{Read, Write};
             use x11rb::protocol::xproto::*;
@@ -1954,15 +1982,23 @@ mod tests {
                             }
                             continue;
                         }
-                        if count == 1 && incr_delay.is_some() {
+                        if (1..=segments).contains(&count)
+                            && let Some(delay) = incr_delay
+                        {
                             reply[1] = 8;
                             reply[4..8].copy_from_slice(&1u32.to_ne_bytes());
                             reply[8..12].copy_from_slice(&requestor_and_property[4..]);
                             reply[16..20].copy_from_slice(&4u32.to_ne_bytes());
-                            stream.write_all(&reply).unwrap();
-                            stream.write_all(b"text").unwrap();
+                            if count < segments {
+                                std::thread::sleep(delay);
+                            }
                             let event = property_notify(sequence, requestor_and_property);
-                            stream.write_all(&event).unwrap();
+                            // The reader can give up and leave.
+                            for bytes in [&reply[..], b"text", &event[..]] {
+                                if stream.write_all(bytes).is_err() {
+                                    return;
+                                }
+                            }
                             continue;
                         }
                     }
@@ -2047,6 +2083,54 @@ mod tests {
         drop(clipboard);
         drop(guard);
         wait_for_clipboard_handovers();
+    }
+
+    /// Pastes from an owner that sends `segments` of four bytes, through a reader with the given
+    /// limits.
+    fn paste_segments(
+        delay: Duration,
+        segments: usize,
+        time_limit: Duration,
+        max_bytes: usize,
+    ) -> Result<ClipboardData> {
+        let guard = CLIPBOARD_TEST.lock();
+        let mock = MockX11::new();
+        let clipboard = Clipboard::new(&mock.display).unwrap();
+        let owner = MockX11::with_incr_segments(Some(delay), segments);
+        owner
+            .incr_atom
+            .store(clipboard.inner.atoms.INCR, Ordering::Relaxed);
+        let mut reader = XContext::new(&owner.display).unwrap();
+        reader.paste_ends = Instant::now() + time_limit;
+        reader.paste_max_bytes = max_bytes;
+
+        let data = clipboard.inner.read_single(
+            &reader,
+            ClipboardKind::Standard,
+            clipboard.inner.atoms.UTF8_STRING,
+            Instant::now() + LONG_TIMEOUT_DUR,
+        );
+
+        drop(clipboard);
+        drop(guard);
+        wait_for_clipboard_handovers();
+        data
+    }
+
+    #[test]
+    fn incr_read_gives_up_on_an_owner_that_never_finishes() {
+        let pause = Duration::from_millis(10);
+        let limit = Duration::from_millis(500);
+        let error = paste_segments(pause, 500, limit, CLIPBOARD_MAX_BYTES).unwrap_err();
+        assert!(error.to_string().contains("in time"), "{error}");
+    }
+
+    #[test]
+    fn incr_read_takes_no_more_than_the_byte_limit() {
+        for (segments, accepted) in [(3, true), (4, false)] {
+            let data = paste_segments(Duration::ZERO, segments, TRANSFER_TIME_LIMIT, 12);
+            assert_eq!(data.is_ok(), accepted, "{segments} segments");
+        }
     }
 
     #[test]
