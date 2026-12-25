@@ -23,6 +23,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::LineWrapper;
 
 mod divided_clusters;
+mod mixed_rows;
+
+use mixed_rows::MixedLine;
 
 /// A laid out and styled line of text
 #[derive(Default, Debug)]
@@ -4435,7 +4438,7 @@ impl WrapPlan {
 
     fn row_starts(
         &self,
-        clusters: &[&LineCluster],
+        advances: impl Iterator<Item = Pixels>,
         width: Pixels,
         max_lines: Option<usize>,
     ) -> SmallVec<[usize; 8]> {
@@ -4445,24 +4448,23 @@ impl WrapPlan {
         let bitsets = self.bitsets();
         let (preferred, continuation) = bitsets.slices();
         let mut wrapping = WrapState::new(0);
+        let mut advances = advances.enumerate().peekable();
         let mut x = Pixels::ZERO;
-        let mut i = 0;
-        while i < clusters.len() {
-            let item = (i, x);
-            if preferred[i / 64] & (1 << (i % 64)) != 0 {
+        while let Some((ix, advance)) = advances.next() {
+            let item = (ix, x);
+            if preferred[ix / 64] & (1 << (ix % 64)) != 0 {
                 wrapping.prefer(item);
             }
-            loop {
-                x += clusters[i].advance;
-                i += 1;
-                if i == clusters.len()
-                    || continuation.is_none_or(|bits| bits[i / 64] & (1 << (i % 64)) == 0)
+            x += advance;
+            if let Some(bits) = continuation {
+                while let Some((_, advance)) =
+                    advances.next_if(|(ix, _)| bits[ix / 64] & (1 << (ix % 64)) != 0)
                 {
-                    break;
+                    x += advance;
                 }
             }
             while let Some((at, _)) = wrapping.next_break(item, x, width) {
-                starts.push(clusters[at].index);
+                starts.push(at);
                 if max_lines == Some(starts.len() + 1) {
                     return starts;
                 }
@@ -4659,6 +4661,28 @@ impl CachedLine {
 
         // Each row holds consecutive text, which a line with parts in both directions doesn't
         // paint side by side. Find the rows in the order of the text first.
+        if let Some(mixed) = MixedLine::new(line) {
+            let plan = self.plan.get_or_init(|| {
+                LineLayout::ordered_wrap_plan(text, mixed.glyph_count(), mixed.text_indices())
+            });
+            let row_starts = mixed.row_starts(plan, width, max_lines);
+            if row_starts.is_empty() {
+                return (line.clone(), SmallVec::new());
+            }
+            let (line, boundaries) = mixed.in_rows(text, &row_starts);
+            return (Arc::new(line), boundaries);
+        }
+        self.wrap_clusters(text, width, max_lines)
+    }
+
+    /// Wraps a line with parts in both directions whose clusters can have several glyphs.
+    fn wrap_clusters(
+        &self,
+        text: &str,
+        width: Pixels,
+        max_lines: Option<usize>,
+    ) -> (Arc<LineLayout>, SmallVec<[WrapBoundary; 1]>) {
+        let line = &self.layout;
         let clusters = line.clusters();
         let mut logical = clusters.iter().collect_vec();
         logical.sort_by_key(|cluster| cluster.index);
@@ -4672,9 +4696,13 @@ impl CachedLine {
                 logical.iter().map(|cluster| cluster.index),
             )
         });
-        let row_starts = plan.row_starts(&logical, width, max_lines);
+        let advances = logical.iter().map(|cluster| cluster.advance);
+        let mut row_starts = plan.row_starts(advances, width, max_lines);
         if row_starts.is_empty() {
             return (line.clone(), SmallVec::new());
+        }
+        for start in &mut row_starts {
+            *start = logical[*start].index;
         }
         let (line, boundaries) = line.in_rows(text, clusters, &row_starts, repeated_offsets);
         (Arc::new(line), boundaries)
@@ -7411,6 +7439,92 @@ mod tests {
             ]
         );
         assert_eq!(layout.source_breaks().collect_vec(), [1, 3]);
+    }
+
+    /// Lines of both directions wrap the same whether their glyphs are moved in spans or one
+    /// cluster at a time.
+    #[test]
+    fn spans_and_clusters_make_the_same_rows() {
+        let mut seed = 1u64;
+        let mut random = |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % limit
+        };
+        let mut compared = 0;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            let mut words: Vec<(bool, Vec<usize>)> = Vec::new();
+            for _ in 0..1 + random(9) {
+                let right_to_left = random(2) == 0;
+                let mut indices = Vec::new();
+                for _ in 0..1 + random(6) {
+                    indices.push(text.len());
+                    text.push(match (random(4), right_to_left) {
+                        (0, _) => ' ',
+                        (_, true) => 'ש',
+                        (_, false) => 'a',
+                    });
+                }
+                words.push((right_to_left, indices));
+            }
+            if random(2) == 0 {
+                words.reverse();
+            }
+            let fonts = 1 + random(3);
+            let mut x = 0.;
+            let mut runs: Vec<ShapedRun> = Vec::new();
+            for (right_to_left, mut indices) in words {
+                if right_to_left {
+                    indices.reverse();
+                }
+                let font_id = FontId(random(fonts));
+                if runs.last().is_none_or(|run| run.font_id != font_id) || random(4) == 0 {
+                    runs.push(ShapedRun {
+                        font_id,
+                        glyphs: ShapedGlyphs::default(),
+                    });
+                }
+                let glyphs = &mut runs.last_mut().unwrap().glyphs;
+                for index in indices {
+                    let is_space = text.as_bytes()[index] == b' ';
+                    glyphs.push(ShapedGlyph {
+                        id: GlyphId(if is_space { 1 } else { 2 }),
+                        ..glyph_at(x, index)
+                    });
+                    x += [0., 3.3, 7.1, 10.7, -0.4][random(5)];
+                }
+            }
+            let line = CachedLine {
+                layout: Arc::new(LineLayout {
+                    font_size: px(12.),
+                    width: px(x),
+                    ascent: px(9.),
+                    descent: px(3.),
+                    runs,
+                    len: text.len(),
+                }),
+                plan: Default::default(),
+                wraps: SmallVec::new(),
+            };
+            if !line.layout.has_mixed_order() {
+                continue;
+            }
+            assert!(MixedLine::new(&line.layout).is_some());
+            let width = px(5. + random(120) as f32);
+            let max_lines = [None, Some(2), Some(3)][random(3)];
+            let clusters = CachedLine {
+                layout: line.layout.clone(),
+                plan: Default::default(),
+                wraps: SmallVec::new(),
+            };
+            let spans = line.wrap(&text, width, max_lines);
+            let clusters = clusters.wrap_clusters(&text, width, max_lines);
+            assert_eq!(format!("{spans:?}"), format!("{clusters:?}"), "{text:?}");
+            compared += usize::from(!spans.1.is_empty());
+        }
+        assert!(compared > 5_000, "{compared}");
     }
 
     #[test]
