@@ -13,6 +13,7 @@
 # Usage: script/sync-lockfile <workspace directory>
 
 set -euo pipefail
+unset CDPATH
 
 if [[ $# -ne 1 ]]; then
   echo "usage: $0 <workspace directory>" >&2
