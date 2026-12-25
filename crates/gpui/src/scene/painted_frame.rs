@@ -1,19 +1,26 @@
 use super::{
-    CompositeGroup, DrawOrder, MonochromeSprite, PaintCustom, PaintedPath, PolychromeSprite, Quad,
-    Scene, Shadow, SubpixelSprite, Underline,
+    BatchIterator, CompositeGroup, DrawOrder, MonochromeSprite, PaintCustom, PaintedPath,
+    PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, SubpixelSprite, Underline,
 };
 use crate::effect::EffectImages;
 
 /// What a scene painted, kept to tell whether a later scene looks the same.
 #[derive(Default)]
 pub struct PaintedFrame {
-    shadows: Vec<Shadow>,
-    quads: Vec<Quad>,
-    paths: Vec<PaintedPath>,
-    underlines: Vec<Underline>,
-    monochrome_sprites: Vec<MonochromeSprite>,
-    subpixel_sprites: Vec<SubpixelSprite>,
-    polychrome_sprites: Vec<PolychromeSprite>,
+    /// The shadows of the scene.
+    pub shadows: Vec<Shadow>,
+    /// The quads of the scene.
+    pub quads: Vec<Quad>,
+    /// The paths of the scene.
+    pub paths: Vec<PaintedPath>,
+    /// The underlines of the scene.
+    pub underlines: Vec<Underline>,
+    /// The monochrome sprites of the scene.
+    pub monochrome_sprites: Vec<MonochromeSprite>,
+    /// The subpixel sprites of the scene.
+    pub subpixel_sprites: Vec<SubpixelSprite>,
+    /// The polychrome sprites of the scene.
+    pub polychrome_sprites: Vec<PolychromeSprite>,
     effects: Vec<(DrawOrder, u64)>,
     effect_images: EffectImages,
     groups: Vec<CompositeGroup>,
@@ -45,6 +52,32 @@ impl PaintedFrame {
         self.root_opacity = scene.composite.root_opacity;
         self.recorded = true;
         true
+    }
+
+    /// Everything that was recorded in the order it was painted, except for effects.
+    pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
+        BatchIterator {
+            shadows: &self.shadows,
+            shadows_start: 0,
+            quads: &self.quads,
+            quads_start: 0,
+            paths: &self.paths,
+            paths_start: 0,
+            underlines: &self.underlines,
+            underlines_start: 0,
+            monochrome_sprites: &self.monochrome_sprites,
+            monochrome_sprites_start: 0,
+            subpixel_sprites: &self.subpixel_sprites,
+            subpixel_sprites_start: 0,
+            polychrome_sprites: &self.polychrome_sprites,
+            polychrome_sprites_start: 0,
+            customs: &[],
+            customs_start: 0,
+            surfaces: &[],
+            surfaces_start: 0,
+            native_views: &[],
+            native_views_start: 0,
+        }
     }
 
     /// Whether `scene` paints exactly what was recorded. The atlas tiles it refers to must

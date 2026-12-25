@@ -129,10 +129,7 @@ impl AtlasChanges {
     }
 
     /// Для многократных проверок в одном кадре строит индекс по одной оси.
-    pub(crate) fn tile_filter(
-        &self,
-        sprite_count: usize,
-    ) -> Option<impl Fn(&AtlasTile) -> bool + '_> {
+    pub fn tile_filter(&self, sprite_count: usize) -> Option<impl Fn(&AtlasTile) -> bool + '_> {
         use crate::{Along, Axis, point};
 
         // На коротких списках дешевле обойти записи в исходном порядке.

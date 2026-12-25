@@ -91,6 +91,8 @@ impl Plan {
 pub(crate) struct Frame<'a> {
     pub(crate) batches: Batches<'a>,
     pub(crate) regions: &'a [DamageRegion],
+    /// The regions in here are parts of this one, whose first row patterns start at.
+    pub(crate) scrolled: DamageRegion,
     pub(crate) tiles: Tiles<'a>,
     /// The pixels under the scene.
     pub(crate) background: u32,
@@ -456,7 +458,7 @@ pub(crate) struct Painter {
 }
 
 /// What is left of `part` above, below and on both sides of `inside`.
-fn around(part: DamageRegion, inside: DamageRegion) -> [DamageRegion; 4] {
+pub(crate) fn around(part: DamageRegion, inside: DamageRegion) -> [DamageRegion; 4] {
     let DamageRegion { top, bottom, .. } = inside;
     let [mut above, mut below, mut left, mut right] = [part; 4];
     (above.bottom, below.top) = (top, bottom);
@@ -473,6 +475,11 @@ impl Painter {
             if part.is_empty() {
                 continue;
             }
+            let region = if region.intersect(frame.scrolled) == region {
+                frame.scrolled
+            } else {
+                region
+            };
             let cover = frame.batches.last_opaque_cover(part);
             match self.opaque_image(frame, part) {
                 Some((image, inside)) if cover < Some(image) => {
@@ -485,7 +492,7 @@ impl Painter {
                     let canvas = &mut canvas.limited(inside);
                     self.draw_part(frame, canvas, region, inside, Some(image));
                 }
-                _ => self.draw_part(frame, canvas, region, part, cover),
+                _ => self.draw_part(frame, &mut canvas.limited(part), region, part, cover),
             }
         }
     }

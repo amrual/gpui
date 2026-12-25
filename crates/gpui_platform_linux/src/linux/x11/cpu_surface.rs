@@ -171,7 +171,8 @@ impl CpuSurface for X11CpuSurface {
             Frame::Shared(frame) => frame.pixels(&self.window.xcb)?,
             Frame::Private(pixels) => pixels,
         };
-        let canvas = Canvas::new(pixels, self.size.width.into(), self.size.height.into());
+        let canvas =
+            Canvas::new(pixels, self.size.width.into(), self.size.height.into()).with_last_frame();
         let changed = renderer.draw(scene, canvas, 1);
         let parts = parts_to_copy(&changed, mem::take(&mut self.exposed));
         match frame {

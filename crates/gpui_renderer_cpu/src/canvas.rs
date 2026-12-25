@@ -13,6 +13,8 @@ pub struct Canvas<'a> {
     top: usize,
     /// The columns and rows to draw.
     limit: DamageRegion,
+    /// Whether the pixels are those of the last frame.
+    pub(crate) shows_last_frame: bool,
 }
 
 /// All columns of `height` rows from `top` on.
@@ -41,6 +43,30 @@ impl<'a> Canvas<'a> {
             height,
             top: 0,
             limit: limit(width, 0, height),
+            shows_last_frame: false,
+        }
+    }
+
+    /// Says that all pixels still are what the renderer drew last, so that it can move them when
+    /// something scrolls.
+    pub fn with_last_frame(mut self) -> Self {
+        self.shows_last_frame = true;
+        self
+    }
+
+    /// Moves pixels down by `by` rows, or up if that is negative, so that they fill `to`.
+    pub(crate) fn scroll(&mut self, to: DamageRegion, by: i32) {
+        let columns = to.left as usize..to.right as usize;
+        let mut copy = |row: i32| {
+            let from = (row - by) as usize * self.width;
+            let to = row as usize * self.width + columns.start;
+            self.pixels
+                .copy_within(from + columns.start..from + columns.end, to);
+        };
+        if by < 0 {
+            (to.top..to.bottom).for_each(&mut copy);
+        } else {
+            (to.top..to.bottom).rev().for_each(&mut copy);
         }
     }
 
@@ -58,6 +84,7 @@ impl<'a> Canvas<'a> {
                     height,
                     top,
                     limit: limit(width, top, height),
+                    shows_last_frame: false,
                 }
             })
     }
