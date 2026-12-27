@@ -1280,6 +1280,23 @@ impl Platform for WindowsPlatform {
     }
 }
 
+fn peek_message(msg: &mut MSG, first: u32, last: u32, kind: PEEK_MESSAGE_REMOVE_TYPE) -> bool {
+    // SAFETY: PeekMessageW writes a message from this UI thread's queue.
+    unsafe { PeekMessageW(msg, None, first, last, PM_REMOVE | kind) }.as_bool()
+}
+
+fn take_input(msg: &mut MSG) -> bool {
+    if !peek_message(msg, WM_KEYFIRST, WM_IME_KEYLAST, PM_QS_POSTMESSAGE) {
+        return peek_message(msg, 0, 0, PM_QS_INPUT);
+    }
+    if msg.message == WM_QUIT {
+        // SAFETY: This only sets the quit flag of the calling thread again.
+        unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+        return false;
+    }
+    true
+}
+
 impl WindowsPlatformInner {
     pub(crate) fn window_appearance(&self) -> WindowAppearance {
         self.appearance_override
@@ -1423,8 +1440,9 @@ impl WindowsPlatformInner {
                 Some(0)
             }
             WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD => {
-                self.foreground
-                    .handle_wake(FOREGROUND_BUDGET, || self.pump_paint_and_input());
+                self.foreground.handle_wake(FOREGROUND_BUDGET, || {
+                    self.pump_paint_and_input(MAX_PAINT_DELAY)
+                });
                 Some(0)
             }
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
@@ -1552,20 +1570,22 @@ impl WindowsPlatformInner {
         closing.push(destruction);
     }
 
-    fn pump_paint_and_input(&self) {
+    fn pump_paint_and_input(&self, budget: Duration) {
         let mut msg = MSG::default();
-        // SAFETY: PeekMessageW writes a message from this UI thread's queue.
-        let peek = |msg: &mut MSG, kind| unsafe {
-            PeekMessageW(msg, None, 0, 0, PM_REMOVE | kind).as_bool()
-        };
         // Posted wakes take priority over paint messages. Give one paint a turn
         // before draining input and returning to the main loop.
-        if peek(&mut msg, PM_QS_PAINT) {
+        if peek_message(&mut msg, 0, 0, PM_QS_PAINT) {
             self.dispatch_message(&msg);
         }
+        let start = Instant::now();
         let mut last_message = 0;
-        while peek(&mut msg, PM_QS_INPUT) {
+        while take_input(&mut msg) {
             self.dispatch_message(&msg);
+            // A held key can repeat faster than a heavy window handles it.
+            // What is left keeps its order in the main loop.
+            if start.elapsed() >= budget {
+                break;
+            }
             // Windows merges waiting moves, so a second one in a row has only
             // just arrived. A fast mouse could keep this loop going for good.
             if is_mouse_move(msg.message) && is_mouse_move(last_message) {
@@ -2292,6 +2312,66 @@ mod tests {
         assert!(format!("{error:#}").contains("can only be shown in this process's session"));
         accept.context("choosing headless mode after the fallback")?;
         chosen.context("opening a window in the chosen headless mode")
+    }
+
+    #[test]
+    fn typed_characters_come_before_the_next_input() -> anyhow::Result<()> {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage, WM_APP, WM_CHAR,
+                WM_DEADCHAR, WM_IME_COMPOSITION, WM_QUIT,
+            },
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        let typed = [WM_CHAR, WM_DEADCHAR, WM_IME_COMPOSITION];
+        let mut msg = MSG::default();
+        for message in [WM_APP].into_iter().chain(typed) {
+            // SAFETY: The messages go to this thread's live platform window.
+            unsafe { PostMessageW(Some(platform.handle), message, WPARAM(0), LPARAM(0)) }?;
+        }
+        for message in typed {
+            assert!(super::take_input(&mut msg));
+            assert_eq!(msg.message, message);
+        }
+        assert!(!super::take_input(&mut msg));
+
+        // SAFETY: This only sets the quit flag of this test thread, which is read below.
+        unsafe { PostQuitMessage(7) };
+        assert!(!super::take_input(&mut msg));
+        let mut take = |first, last| {
+            // SAFETY: PeekMessageW writes a message from this test thread's queue.
+            unsafe { PeekMessageW(&mut msg, None, first, last, PM_REMOVE) }
+                .as_bool()
+                .then_some((msg.message, msg.wParam.0))
+        };
+        assert_eq!(take(WM_APP, WM_APP), Some((WM_APP, 0)));
+        let quit = std::iter::from_fn(|| take(0, 0)).find(|(message, _)| *message == WM_QUIT);
+        assert_eq!(quit, Some((WM_QUIT, 7)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_run_of_characters_does_not_hold_the_pump() -> anyhow::Result<()> {
+        use std::time::Duration;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{MSG, PostMessageW, WM_CHAR},
+        };
+
+        let platform = super::WindowsPlatform::new(true)?;
+        for (budget, expected) in [(Duration::ZERO, 2), (Duration::MAX, 0)] {
+            for _ in 0..3 {
+                // SAFETY: The message goes to this thread's live platform window.
+                unsafe { PostMessageW(Some(platform.handle), WM_CHAR, WPARAM(0), LPARAM(0)) }?;
+            }
+            platform.inner.pump_paint_and_input(budget);
+            let mut msg = MSG::default();
+            let left = std::iter::from_fn(|| super::take_input(&mut msg).then_some(())).count();
+            assert_eq!(left, expected);
+        }
+        Ok(())
     }
 
     #[test]
